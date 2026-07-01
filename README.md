@@ -18,17 +18,14 @@ Kotlin client for [Nanolytica Cloud](https://cloud.nanolytica.org) analytics. Tr
 
 ## Install
 
-Add the Maven repository and dependency to your app module's `build.gradle.kts`:
+Clone https://github.com/Nanolytica/nanolytica-android-sdk and include the source in your Android project's settings.gradle.kts:
 
 ```kotlin
-repositories {
-    mavenCentral()
-}
-
-dependencies {
-    implementation("org.nanolytica:sdk:0.1.0")
-}
+include(":nanolytica")
+project(":nanolytica").projectDir = file("../nanolytica-android-sdk")
 ```
+
+Then add `implementation(project(":nanolytica"))` to the app module. Use Java 17 and Android SDK 34, and align the Android/Kotlin plugin versions with your root build. The SDK supports Android API 24+. Maven publication is a separate release step; source checkout does not mean the package is on Maven Central.
 
 ## Initialization
 
@@ -280,7 +277,7 @@ Records a pageview. All parameters except `path` are optional. No-op if `optOut(
 
 | Parameter | Type | Description |
 |---|---|---|
-| `path` | `String` | Screen path, e.g. `/home` (≤ 2048 chars) |
+| `path` | `String` | Screen path, e.g. `/home` (≤ 2048 UTF-8 bytes) |
 | `referrer` | `String?` | Previous URL |
 | `screenSize` | `String?` | `WIDTHxHEIGHT`, e.g. `"1080x1920"` |
 | `utmSource` | `String?` | UTM source |
@@ -295,11 +292,11 @@ Records a custom event. Throws `Nanolytica.Error` subclass on validation failure
 
 | Subclass | Condition |
 |---|---|
-| `Error.InvalidEventName` | Name empty, >64 chars, or bad chars |
+| `Error.InvalidEventName` | Name empty, >64 UTF-8 bytes, or bad UTF-8 bytes |
 | `Error.ReservedPrefix` | Name starts with `nanolytica_` |
 | `Error.TooManyProps` | More than 10 props |
-| `Error.InvalidPropKey` | Key empty, >64 chars, or bad chars |
-| `Error.InvalidPropValue` | Value >256 chars |
+| `Error.InvalidPropKey` | Key empty, >64 UTF-8 bytes, or bad UTF-8 bytes |
+| `Error.InvalidPropValue` | Value >256 UTF-8 bytes |
 
 ### `suspend Nanolytica.flush()`
 
@@ -330,17 +327,17 @@ All validation runs locally before any network call:
 | Field | Rule |
 |---|---|
 | `site_id` | Non-empty string |
-| `path` | ≤ 2048 chars |
-| `referrer` | ≤ 2048 chars |
-| `event_name` | 1–64 chars, `^[a-zA-Z0-9_-]+$`, not starting with `nanolytica_` |
-| `props` keys | 1–64 chars, `^[a-zA-Z0-9_-]+$` |
-| `props` values | ≤ 256 chars |
+| `path` | ≤ 2048 UTF-8 bytes |
+| `referrer` | ≤ 2048 UTF-8 bytes |
+| `event_name` | 1–64 UTF-8 bytes, `^[a-zA-Z0-9_-]+$`, not starting with `nanolytica_` |
+| `props` keys | 1–64 UTF-8 bytes, `^[a-zA-Z0-9_-]+$` |
+| `props` values | ≤ 256 UTF-8 bytes |
 | `props` count | ≤ 10 pairs |
 
 ## Transport behavior
 
 - Events queue in a `ConcurrentLinkedDeque`; a coroutine worker drains them one at a time.
-- 5xx and network errors retry with 1 s / 2 s / 4 s backoff. 4xx errors drop the event.
+- 408, 429, 5xx and network errors retry with 1 s / 2 s / 4 s backoff. Other 4xx errors drop the event.
 - Full queue (size = `bufferSize`) drops the oldest to make room.
 - Uses `HttpURLConnection` — no OkHttp runtime dependency.
 - `INTERNET` permission is automatically merged from the library manifest.
@@ -363,7 +360,7 @@ No additional rules needed — `consumer-rules.pro` is bundled with the AAR and 
 - `persist()` must be called before the process is killed. Register a `ProcessLifecycleOwner` `ON_STOP` observer at launch.
 
 **`init` throws**
-- `siteId` is empty. Check that the UUID is set correctly.
+- Check the UUID, positive buffer size, HTTP(S) endpoint and user-agent length.
 
 **Rate limit (429)**
 - Default server limit is 1000 events/min per site. Reduce call frequency or raise the server-side limit.
@@ -376,7 +373,7 @@ No additional rules needed — `consumer-rules.pro` is bundled with the AAR and 
 Requires Android Gradle Plugin and the Android SDK:
 
 ```bash
-./gradlew :test
+gradle testDebugUnitTest
 ```
 
 Unit tests (in `src/test/`) run on the JVM without an emulator.
@@ -384,3 +381,5 @@ Unit tests (in `src/test/`) run on the JVM without an emulator.
 ## License
 
 MIT
+
+`flush(timeoutMillis = 15000)` waits for pending and in-flight send attempts and returns false on timeout or incomplete delivery. It does not confirm database insertion. Persisted queues are checked against the configured site and endpoint. Reinitialization clears pending memory events. Opt-out removes pending and saved events and stops further retries; requests already received cannot be recalled. No engagement or Web Vitals are measured automatically. Persisted events receive their server arrival time when replayed.

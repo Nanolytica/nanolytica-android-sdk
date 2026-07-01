@@ -4,7 +4,8 @@ import android.content.Context
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.ConcurrentLinkedDeque
+import java.util.ArrayDeque
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,36 +52,53 @@ object Nanolytica {
     @Volatile private var optedOut = false
     @Volatile private var persistFile: File? = null
 
-    private val queue = ConcurrentLinkedDeque<String>()
+    private val queue = ArrayDeque<String>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val signal = Channel<Unit>(Channel.CONFLATED)
     private var worker: Job? = null
+    @Volatile private var generation = 0
+    @Volatile private var inFlight = false
+    @Volatile private var failed = false
+    @Volatile private var connection: HttpURLConnection? = null
 
     fun init(context: Context, siteId: String, options: Options = Options()) {
-        require(siteId.isNotEmpty()) { "siteId must be non-empty" }
-        this.siteId = siteId
-        this.options = options
-        this.persistFile = File(context.filesDir, "nanolytica/queue.ndjson").apply {
-            parentFile?.mkdirs()
-        }
-        restore()
-        if (worker == null) {
-            worker = scope.launch { runWorker() }
-        }
+        configure(siteId, options, File(context.filesDir, "nanolytica/queue.ndjson"))
     }
 
+    @Synchronized internal fun configure(siteId: String, options: Options, file: File) {
+        require(Regex("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$").matches(siteId)) { "siteId must be a UUID" }
+        require(options.bufferSize > 0) { "bufferSize must be positive" }
+        require(options.userAgent.toByteArray(Charsets.UTF_8).size <= 512) { "userAgent exceeds 512 bytes" }
+        val url = URL(options.endpoint)
+        require(url.protocol in listOf("http", "https") && url.host.isNotEmpty() && url.userInfo == null && url.query == null && url.ref == null) { "invalid endpoint" }
+        generation++
+        connection?.disconnect()
+        queue.clear()
+        this.siteId = siteId
+        this.options = options.copy(endpoint = options.endpoint.trimEnd('/'))
+        persistFile = file.apply { parentFile?.mkdirs() }
+        restore()
+        if (worker?.isActive != true) worker = scope.launch { runWorker() }
+        signal.trySend(Unit)
+    }
+
+    @Synchronized
     fun setUserAgent(ua: String) {
+        require(ua.toByteArray(Charsets.UTF_8).size <= 512)
         options = options.copy(userAgent = ua)
     }
 
-    fun optOut() {
+    @Synchronized fun optOut() {
         optedOut = true
+        generation++
+        connection?.disconnect()
         queue.clear()
+        persist()
     }
 
-    fun optIn() { optedOut = false }
+    @Synchronized fun optIn() { optedOut = false }
 
-    fun pageview(
+    @Synchronized fun pageview(
         path: String,
         referrer: String? = null,
         screenSize: String? = null,
@@ -91,7 +109,10 @@ object Nanolytica {
         utmTerm: String? = null,
     ) {
         if (!ready()) return
-        if (path.length > 2048) return
+        if (path.toByteArray(Charsets.UTF_8).size > 2048 || path.any { it.code < 32 || it.code == 127 }) return
+        if ((referrer?.toByteArray(Charsets.UTF_8)?.size ?: 0) > 2048) return
+        if (!screenSize.isNullOrEmpty() && !Regex("^[0-9]{1,5}x[0-9]{1,5}$").matches(screenSize)) return
+        if (listOf(utmSource, utmMedium, utmCampaign, utmContent, utmTerm).any { (it?.toByteArray(Charsets.UTF_8)?.size ?: 0) > 256 }) return
         val j = JSONObject().apply {
             put("site_id", siteId)
             put("path", path)
@@ -108,8 +129,9 @@ object Nanolytica {
     }
 
     @Throws(Error::class)
-    fun track(name: String, props: Map<String, String>? = null, value: Double? = null) {
+    @Synchronized fun track(name: String, props: Map<String, String>? = null, value: Double? = null) {
         if (!ready()) return
+        require(value == null || value.isFinite()) { "value must be finite" }
         validateEventName(name)
         val sortedProps = validateProps(props)
         val j = JSONObject().apply {
@@ -126,23 +148,31 @@ object Nanolytica {
         enqueue(j.toString())
     }
 
-    suspend fun flush() {
-        while (queue.isNotEmpty()) {
-            signal.trySend(Unit)
-            delay(50)
-        }
+    suspend fun flush(timeoutMillis: Long = 15_000): Boolean {
+        synchronized(this) { failed = false; signal.trySend(Unit) }
+        return withTimeoutOrNull(timeoutMillis) {
+            while (true) {
+                val state = synchronized(this@Nanolytica) {
+                    if (queue.isEmpty() && !inFlight) 1 else if (failed && !inFlight) -1 else 0
+                }
+                if (state != 0) return@withTimeoutOrNull state == 1
+                delay(25)
+            }
+            @Suppress("UNREACHABLE_CODE") false
+        } ?: false
     }
 
-    fun persist() {
+    @Synchronized fun persist() {
         val file = persistFile ?: return
-        val snapshot = queue.toList()
-        if (snapshot.isEmpty()) return
+        if (queue.isEmpty() || optedOut) { file.delete(); return }
         try {
-            file.writeText(snapshot.joinToString("\n"))
-        } catch (_: Exception) { /* ignore */ }
+            val saved = JSONObject().put("site_id", siteId).put("endpoint", options.endpoint)
+                .put("events", org.json.JSONArray(queue.toList()))
+            val temp = File(file.path + ".tmp")
+            temp.writeText(saved.toString())
+            if (!temp.renameTo(file)) temp.delete()
+        } catch (_: Exception) { /* Storage is optional. */ }
     }
-
-    // --- internals ---
 
     private fun ready(): Boolean {
         if (optedOut) return false
@@ -158,44 +188,79 @@ object Nanolytica {
 
     private fun restore() {
         val file = persistFile ?: return
-        if (!file.exists()) return
         try {
-            file.readText().lineSequence().filter { it.isNotEmpty() }.forEach { queue.addLast(it) }
-            while (queue.size > options.bufferSize) queue.pollFirst()
-            file.delete()
-        } catch (_: Exception) { /* ignore */ }
+            if (!optedOut && file.exists()) {
+                val saved = JSONObject(file.readText())
+                if (saved.optString("site_id") == siteId && saved.optString("endpoint") == options.endpoint) {
+                    val events = saved.getJSONArray("events")
+                    for (i in maxOf(0, events.length() - options.bufferSize) until events.length()) {
+                        val body = events.getString(i)
+                        if (JSONObject(body).optString("site_id") == siteId) queue.addLast(body)
+                    }
+                }
+            }
+        } catch (_: Exception) { /* Discard invalid saved data. */ }
+        finally { file.delete() }
     }
+
+    private data class Pending(val body: String, val options: Options, val generation: Int)
 
     private suspend fun runWorker() {
         while (true) {
             signal.receive()
             while (true) {
-                val next = queue.peekFirst() ?: break
+                val next = synchronized(this) {
+                    if (optedOut || queue.isEmpty()) null else {
+                        inFlight = true
+                        failed = false
+                        Pending(queue.removeFirst(), options, generation)
+                    }
+                } ?: break
                 val ok = send(next)
-                if (ok) queue.pollFirst() else break
+                synchronized(this) {
+                    inFlight = false
+                    if (next.generation == generation && !optedOut) {
+                        failed = !ok
+                        if (!ok) {
+                            queue.addFirst(next.body)
+                            while (queue.size > options.bufferSize) queue.pollLast()
+                        }
+                        if (persistFile?.exists() == true) persist()
+                    }
+                }
+                if (!ok) break
             }
         }
     }
 
-    private suspend fun send(body: String): Boolean {
-        val url = URL(options.endpoint.trimEnd('/') + "/api/collect")
-        val backoffsMs = longArrayOf(0, 1000, 2000, 4000)
-        for (wait in backoffsMs) {
+    private suspend fun send(pending: Pending): Boolean {
+        val url = URL(pending.options.endpoint + "/api/collect")
+        for (wait in longArrayOf(0, 1000, 2000, 4000)) {
             if (wait > 0) delay(wait)
+            var conn: HttpURLConnection? = null
             try {
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10_000
-                    readTimeout = 10_000
-                    requestMethod = "POST"
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("User-Agent", options.userAgent)
+                synchronized(this) {
+                    if (optedOut || pending.generation != generation) return true
+                    conn = (url.openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 10_000
+                        readTimeout = 10_000
+                        requestMethod = "POST"
+                        instanceFollowRedirects = false
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        setRequestProperty("User-Agent", pending.options.userAgent)
+                    }
+                    connection = conn
                 }
-                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                val status = conn.responseCode
-                conn.disconnect()
-                if (status < 500) return true   // 2xx / 4xx: don't retry
-            } catch (_: Exception) { /* retry */ }
+                val active = conn!!
+                active.outputStream.use { it.write(pending.body.toByteArray(Charsets.UTF_8)) }
+                val status = active.responseCode
+                if (status < 500 && status != 408 && status != 429) return true
+            } catch (_: Exception) { /* Retry transient failures. */ }
+            finally {
+                conn?.disconnect()
+                synchronized(this) { if (connection === conn) connection = null }
+            }
         }
         return false
     }
@@ -214,7 +279,7 @@ object Nanolytica {
         for (k in props.keys.sorted()) {
             if (k.isEmpty() || k.length > 64 || !NAME_RE.matches(k)) throw Error.InvalidPropKey
             val v = props[k]!!
-            if (v.length > 256) throw Error.InvalidPropValue
+            if (v.toByteArray(Charsets.UTF_8).size > 256) throw Error.InvalidPropValue
             sorted[k] = v
         }
         return sorted
